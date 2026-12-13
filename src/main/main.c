@@ -24,6 +24,8 @@
 #include "opensky_client.h"
 #include "webserver.h"
 #include "radar.h"
+#include "extras.h"
+#include "esp_heap_caps.h"
 
 #define MAX_WIFI_NETWORKS 30
 #define DEFAULT_SCAN_LIST_SIZE 30
@@ -31,8 +33,10 @@
 #define WIFI_NAMESPACE "wifi"
 #define RADAR_NAMESPACE "radar"
 
-static float radarLat = 13.1993f;
-static float radarLon = 77.7067f;
+static float radarLat = 48.3538f;
+static float radarLon = 11.7861f;
+static bool needAutoLocate = false;
+static bool webServerStarted = false;
 static float radarRangeKm = 100.0f;
 
 // #define I2C_MASTER_NUM              I2C_NUM_0
@@ -125,99 +129,34 @@ void SaveRadarSettings(
     }
 }
 
-static const char *GetCategoryName(
-    int category)
+/* only count what is actually visible on the radar */
+static void UpdatePlaneCount(void)
 {
-    switch (category)
-    {
-    case 2:
-        return "Light";
-
-    case 3:
-        return "Small";
-
-    case 4:
-        return "Large";
-
-    case 5:
-        return "Heavy Vortex";
-
-    case 6:
-        return "Heavy";
-
-    case 8:
-        return "Rotorcraft";
-
-    case 9:
-        return "Glider";
-
-    case 14:
-        return "UAV";
-
-    default:
-        return "Unknown";
-    }
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%d", Radar_VisibleCount());
+    const char *cur = lv_label_get_text(uic_LabelPlaneCount);
+    if (!cur || strcmp(cur, buf) != 0)
+        lv_label_set_text(uic_LabelPlaneCount, buf);
 }
 
 void UpdateSelectedAircraftUI(void)
 {
+    UpdatePlaneCount();
+
     Aircraft *a =
         Radar_GetSelectedAircraft();
 
     if (!a)
     {
+        Extras_ClearAircraft();
         return;
     }
 
-    lv_label_set_text_fmt(
-        uic_LabelPlaneCount,
-        "%d",
-        gAircraftCount);
-
-    lv_label_set_text(
-        uic_LabelCraftName,
-        a->callsign);
-
-    lv_label_set_text(
-        uic_LabelCraftOrigin,
-        a->originCountry);
-
-    char buf[64];
-
-    snprintf(
-        buf,
-        sizeof(buf),
-        "%.0f km/h",
-        a->velocity * 3.6f);
-
-    lv_label_set_text(
-        uic_LabelCraftSpeed,
-        buf);
-
-    snprintf(
-        buf,
-        sizeof(buf),
-        "%.0f ft",
-        a->altitude * 3.28084f);
-
-    lv_label_set_text(
-        uic_LabelCraftAlt,
-        buf);
-
-    snprintf(
-        buf,
-        sizeof(buf),
-        "%.0f°",
-        a->heading);
-
-    lv_label_set_text(
-        uic_LabelCraftHeading,
-        buf);
-
-    lv_label_set_text(
-        uic_LabelCraftCategory,
-        GetCategoryName(
-            a->category));
+    Extras_ShowAircraft(
+        a->icao24,
+        a->callsign,
+        a->altitude,
+        a->velocity);
 }
 
 void setUICoords()
@@ -238,6 +177,9 @@ void setUICoords()
         lv_label_set_text(
             uic_LabelCoords,
             buf);
+
+        Extras_UpdatePositionUI(radarLat, radarLon);
+        Extras_UpdateRangeUI(radarRangeKm);
 
         ESP_LOGW("RADAR", "Radar settings updated in UI");
         lvgl_port_unlock();
@@ -315,6 +257,16 @@ float GetRadarLon(void)
 float GetRadarRange(void)
 {
     return radarRangeKm;
+}
+
+void SetRadarRangeOnly(float rangeKm)
+{
+    radarRangeKm = rangeKm;
+
+    Radar_SetCenter(
+        radarLat,
+        radarLon,
+        radarRangeKm);
 }
 
 void SetRadarSettings(
@@ -540,7 +492,7 @@ void PopulateWifiList(void)
         snprintf(
             text,
             sizeof(text),
-            "%s (%d dBm)",
+            "%.40s (%d dBm)",
             wifiNetworks[i].ssid,
             wifiNetworks[i].rssi);
 
@@ -784,7 +736,7 @@ static void ui_status_timer_cb(lv_timer_t *t)
 
                 lv_label_set_text(
                     uic_wifiStatus,
-                    "Connected");
+                    TR("Verbunden", "Connected"));
 
                 lv_label_set_text(
                     uic_LabelWifiName,
@@ -807,7 +759,7 @@ static void ui_status_timer_cb(lv_timer_t *t)
 
                 lv_label_set_text(
                     uic_LabelConnection,
-                    "Connected");
+                    TR("Verbunden", "Connected"));
 
                 lv_obj_set_style_text_color(uic_LabelConnection, lv_color_hex(0x00FF00), 0);
             }
@@ -819,16 +771,25 @@ static void ui_status_timer_cb(lv_timer_t *t)
                 "Has creds: %d",
                 OpenSky_HasCredentials());
 
-            if (!OpenSky_HasCredentials())
+            /* web page is always available now:
+               API credentials + firmware update */
+            if (!webServerStarted)
             {
-                StartWebServer();
+                webServerStarted =
+                    (StartWebServer() == ESP_OK);
+            }
+
+            if (needAutoLocate)
+            {
+                needAutoLocate = false;
+                Extras_LocateViaWifi();
             }
         }
         else
         {
             lv_label_set_text(
                 uic_LabelConnection,
-                "Disconnected");
+                TR("Getrennt", "Disconnected"));
 
             lv_obj_set_style_text_color(
                 uic_LabelConnection,
@@ -840,7 +801,15 @@ static void ui_status_timer_cb(lv_timer_t *t)
 
 static void radar_update_timer_cb(void *pvParameters)
 {
-    static char json[65536];
+    const size_t jsonSize = 256 * 1024;
+    char *json = heap_caps_malloc(jsonSize, MALLOC_CAP_SPIRAM);
+
+    if (!json)
+    {
+        ESP_LOGE("RADAR", "No memory for JSON buffer");
+        vTaskDelete(NULL);
+        return;
+    }
 
     while (1)
     {
@@ -872,13 +841,17 @@ static void radar_update_timer_cb(void *pvParameters)
             float maxLon =
                 centerLon + lonDelta;
 
-            if (OpenSky_GetAircraftJson(
-                    minLat,
-                    maxLat,
-                    minLon,
-                    maxLon,
-                    json,
-                    sizeof(json)))
+            Net_Lock();
+            bool gotData = OpenSky_GetAircraftJson(
+                minLat,
+                maxLat,
+                minLon,
+                maxLon,
+                json,
+                jsonSize);
+            Net_Unlock();
+
+            if (gotData)
             {
                 OpenSky_ParseAircraft(json);
 
@@ -886,17 +859,27 @@ static void radar_update_timer_cb(void *pvParameters)
                     xTaskGetTickCount() *
                     portTICK_PERIOD_MS;
 
-                if (lvgl_port_lock(0))
+                if (lvgl_port_lock(-1))
                 {
-                    UpdateSelectedAircraftUI();
+                    OpenSky_CommitParsed();
                     Radar_ReconcileSelection();
+                    Extras_FillLabels();
+                    UpdateSelectedAircraftUI();
 
                     Radar_Refresh();
                     lvgl_port_unlock();
                 }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(15000));
+        /* OpenSky charges double for areas above 25 square degrees
+           (radius above ~200 km) -> ask only half as often there */
+        {
+            float latSpan = 2.0f * radarRangeKm / 111.0f;
+            float lonSpan = 2.0f * radarRangeKm /
+                            (111.0f * cosf(radarLat * M_PI / 180.0f));
+            bool bigArea = (latSpan * lonSpan) > 25.0f;
+            vTaskDelay(pdMS_TO_TICKS(bigArea ? 30000 : 15000));
+        }
     }
 }
 
@@ -916,11 +899,39 @@ static void RadarPredictTask(
 
         if (lvgl_port_lock(-1))
         {
+            /* keep the selected aircraft inside the radar,
+               otherwise switch to the one closest to the centre */
+            if (Radar_ReconcileSelection())
+                UpdateSelectedAircraftUI();
+
+            /* aircraft fly in and out of the circle all the time */
+            UpdatePlaneCount();
+
+            /* labels for the radar (once per second is enough) */
+            static int labelTick = 0;
+            if (++labelTick >= 4)
+            {
+                labelTick = 0;
+                Extras_FillLabels();
+            }
+
             Radar_Refresh();
-            lv_label_set_text_fmt(
-                uic_LabelAPIRefresh,
-                "%lus ago",
-                ageSec);
+            /* "Live" (green) while fresh, otherwise seconds (orange) */
+            if (lastApiUpdateMs == 0)
+            {
+                lv_label_set_text(uic_LabelAPIRefresh, "-");
+                lv_obj_set_style_text_color(uic_LabelAPIRefresh, lv_color_hex(0x9AA0B5), 0);
+            }
+            else if (ageSec < 30)
+            {
+                lv_label_set_text(uic_LabelAPIRefresh, "Live");
+                lv_obj_set_style_text_color(uic_LabelAPIRefresh, lv_color_hex(0x00F912), 0);
+            }
+            else
+            {
+                lv_label_set_text_fmt(uic_LabelAPIRefresh, "%lu s", ageSec);
+                lv_obj_set_style_text_color(uic_LabelAPIRefresh, lv_color_hex(0xF98A00), 0);
+            }
             lvgl_port_unlock();
         }
 
@@ -961,6 +972,7 @@ void app_main()
     if (lvgl_port_lock(-1))
     {
         ui_init();
+        Extras_InitUI();
         lv_timer_create(
             ui_status_timer_cb,
             500,
@@ -969,27 +981,43 @@ void app_main()
         Radar_AttachToObject(
             uic_Imageradar);
 
+        /* 25 frames per second are enough for the sweep */
         lv_timer_create(
             radar_sweep_timer_cb,
-            30,
+            40,
             NULL);
 
         Radar_SetCenter(
-            12.9716f,
-            77.5946f,
-            100.0f);
+            radarLat,
+            radarLon,
+            radarRangeKm);
 
         lvgl_port_unlock();
     }
 
+    Extras_Start();
+
+
+    /* last state survives power loss: centre + radius are saved on every
+       change. First start: the home position (default Munich Airport). */
     if (!LoadRadarSettings(
             &radarLat,
             &radarLon,
             &radarRangeKm))
     {
-        radarLat = 13.1993f;
-        radarLon = 77.7067f;
+        radarLat = Extras_HomeLat();
+        radarLon = Extras_HomeLon();
         radarRangeKm = 100.0f;
+    }
+
+    if (radarRangeKm < 5.0f || radarRangeKm > 500.0f)
+        radarRangeKm = 100.0f;
+
+    if (radarLat < -90.0f || radarLat > 90.0f ||
+        radarLon < -180.0f || radarLon > 180.0f)
+    {
+        radarLat = Extras_HomeLat();
+        radarLon = Extras_HomeLon();
     }
 
     Radar_SetCenter(
@@ -997,13 +1025,15 @@ void app_main()
         radarLon,
         radarRangeKm);
 
-    xTaskCreate(
+    /* network work on core 0; the display (LVGL) runs on core 1 */
+    xTaskCreatePinnedToCore(
         radar_update_timer_cb,
         "RadarTask",
         12288,
         NULL,
         5,
-        NULL);
+        NULL,
+        0);
 
     xTaskCreatePinnedToCore(
         RadarPredictTask,

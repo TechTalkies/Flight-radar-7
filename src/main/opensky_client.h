@@ -28,6 +28,9 @@ typedef struct
 
     uint32_t lastUpdateMs;
 
+    char labelFlight[16];   /* e.g. "LH 638" */
+    char labelType[12];     /* e.g. "A321"  */
+
 } Aircraft;
 
 extern Aircraft gAircraft[MAX_AIRCRAFT];
@@ -43,6 +46,9 @@ bool OpenSky_GetAircraftJson(
     float maxLon,
     char *buffer,
     size_t bufferSize);
+
+/* replace the displayed aircraft list with the last parsed one (LVGL lock held) */
+void OpenSky_CommitParsed(void);
 
 bool OpenSky_ParseAircraft(
     const char *json);

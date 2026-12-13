@@ -12,6 +12,7 @@
 #include "cJSON.h"
 
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 
 #define OPENSKY_NAMESPACE "opensky"
 
@@ -36,10 +37,21 @@ static size_t responseCapacity = 0;
 Aircraft gAircraft[MAX_AIRCRAFT];
 int gAircraftCount = 0;
 
+/* parsing goes into a staging list; the display list is only replaced
+   in one step (OpenSky_CommitParsed, with the LVGL lock held), so the radar
+   never sees a half-filled or empty list */
+static Aircraft *stage = NULL;
+static int stageCount = 0;
+
 bool OpenSky_ParseAircraft(
     const char *json)
 {
-    gAircraftCount = 0;
+    stageCount = 0;
+
+    if (!stage)
+        stage = heap_caps_calloc(MAX_AIRCRAFT, sizeof(Aircraft), MALLOC_CAP_SPIRAM);
+    if (!stage)
+        return false;
 
     cJSON *root =
         cJSON_Parse(json);
@@ -63,7 +75,7 @@ bool OpenSky_ParseAircraft(
 
     for (int i = 0;
          i < count &&
-         gAircraftCount < MAX_AIRCRAFT;
+         stageCount < MAX_AIRCRAFT;
          i++)
     {
         cJSON *state =
@@ -75,7 +87,7 @@ bool OpenSky_ParseAircraft(
             continue;
 
         Aircraft *a =
-            &gAircraft[gAircraftCount];
+            &stage[stageCount];
 
         memset(
             a,
@@ -110,10 +122,19 @@ bool OpenSky_ParseAircraft(
 
         if (!icao ||
             !lat ||
-            !lon)
+            !lon ||
+            !cJSON_IsNumber(lat) ||
+            !cJSON_IsNumber(lon))
         {
             continue;
         }
+
+        /* aircraft parked or taxiing at an airport: not shown on the radar */
+        cJSON *onGround =
+            cJSON_GetArrayItem(state, 8);
+
+        if (cJSON_IsTrue(onGround))
+            continue;
 
         if (country &&
             cJSON_IsString(country))
@@ -173,12 +194,20 @@ bool OpenSky_ParseAircraft(
         a->lastUpdateMs = xTaskGetTickCount() *
                           portTICK_PERIOD_MS;
 
-        gAircraftCount++;
+        stageCount++;
     }
 
     cJSON_Delete(root);
 
     return true;
+}
+
+void OpenSky_CommitParsed(void)
+{
+    if (!stage)
+        return;
+    memcpy(gAircraft, stage, sizeof(Aircraft) * stageCount);
+    gAircraftCount = stageCount;
 }
 
 static esp_err_t HttpEventHandler(esp_http_client_event_t *evt)
@@ -381,11 +410,13 @@ static bool EnsureToken(void)
 
 bool OpenSky_Init(void)
 {
-    responseCapacity = 65536;
+    responseCapacity = 256 * 1024;
 
-    responseBuffer =
-        malloc(
-            responseCapacity);
+    if (!responseBuffer)
+        responseBuffer =
+            heap_caps_malloc(
+                responseCapacity,
+                MALLOC_CAP_SPIRAM);
 
     if (!responseBuffer)
         return false;

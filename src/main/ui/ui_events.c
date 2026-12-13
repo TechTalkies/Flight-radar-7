@@ -9,6 +9,8 @@
 #include "opensky_client.h"
 #include "radar.h"
 #include "main.h"
+#include "extras.h"
+#include "esp_system.h"
 
 /*
 void wifi_connect_btn_cb(lv_event_t *e)
@@ -24,7 +26,7 @@ static void msgbox_event_cb(lv_event_t *e)
 	const char *txt =
 		lv_msgbox_get_active_btn_text(obj);
 
-	if (txt && strcmp(txt, "Forget") == 0)
+	if (txt && strcmp(txt, TR("Vergessen", "Forget")) == 0)
 	{
 		nvs_handle_t handle;
 
@@ -43,15 +45,13 @@ static void msgbox_event_cb(lv_event_t *e)
 
 		lv_label_set_text(
 			uic_wifiName,
-			"No WiFi Selected");
+			TR("Kein WLAN gewaehlt", "No WiFi selected"));
 
 		lv_textarea_set_text(
 			uic_wifiPassword,
 			"");
 
-		lv_textarea_set_text(
-			uic_wifiStatus,
-			"Not connected");
+		esp_restart();
 	}
 
 	lv_msgbox_close(obj);
@@ -67,7 +67,7 @@ static void api_msgbox_event_cb(
 		lv_msgbox_get_active_btn_text(obj);
 
 	if (txt &&
-		strcmp(txt, "Forget") == 0)
+		strcmp(txt, TR("Vergessen", "Forget")) == 0)
 	{
 		nvs_handle_t handle;
 
@@ -97,17 +97,15 @@ static void api_msgbox_event_cb(
 
 void forgetWifi(lv_event_t *e)
 {
-	static const char *btns[] =
-		{
-			"Cancel",
-			"Forget",
-			""};
+	static const char *btnsDe[] = {"Abbrechen", "Vergessen", ""};
+	static const char *btnsEn[] = {"Cancel", "Forget", ""};
+	const char **btns = Extras_IsGerman() ? btnsDe : btnsEn;
 
 	lv_obj_t *mbox =
 		lv_msgbox_create(
 			NULL,
-			"Forget WiFi?",
-			"Stored WiFi credentials will be removed.\n And device will be resetarted",
+			TR("WLAN vergessen?", "Forget WiFi?"),
+			TR("Die gespeicherten WLAN-Daten werden geloescht.\nDanach startet das Geraet neu.", "The saved WiFi settings will be deleted.\nThe device will restart."),
 			btns,
 			false);
 
@@ -122,47 +120,14 @@ void forgetWifi(lv_event_t *e)
 
 void Radar_SelectPrev(lv_event_t *e)
 {
-	if (gAircraftCount <= 0)
-	{
-		selectedAircraft = -1;
-		return;
-	}
-
-	selectedAircraft--;
-
-	if (selectedAircraft < 0)
-	{
-		selectedAircraft =
-			gAircraftCount - 1;
-	}
-
-	strcpy(
-		selectedIcao24,
-		gAircraft[selectedAircraft].icao24);
-
+	Radar_SelectStep(-1);
 	Radar_Refresh();
 	UpdateSelectedAircraftUI();
 }
 
 void Radar_SelectNext(lv_event_t *e)
 {
-	if (gAircraftCount <= 0)
-	{
-		selectedAircraft = -1;
-		return;
-	}
-
-	selectedAircraft++;
-
-	if (selectedAircraft >= gAircraftCount)
-	{
-		selectedAircraft = 0;
-	}
-
-	strcpy(
-		selectedIcao24,
-		gAircraft[selectedAircraft].icao24);
-
+	Radar_SelectStep(+1);
 	Radar_Refresh();
 	UpdateSelectedAircraftUI();
 }
@@ -186,10 +151,15 @@ lv_textarea_get_text(
 	uic_TextRange));
 */
 
-	SetRadarSettings(
-		lat,
-		lon,
-		100.0f);
+	if (lat < -90.0f || lat > 90.0f ||
+		lon < -180.0f || lon > 180.0f)
+	{
+		return;
+	}
+
+	Extras_CoordSave(lat, lon);
+
+	lv_obj_add_flag(uic_DialogCoord, LV_OBJ_FLAG_HIDDEN);
 
 	Radar_Refresh();
 }
@@ -221,17 +191,15 @@ void toggleLabels(lv_event_t *e)
 
 void forgetAPI(lv_event_t *e)
 {
-	static const char *btns[] =
-		{
-			"Cancel",
-			"Forget",
-			""};
+	static const char *btnsDe[] = {"Abbrechen", "Vergessen", ""};
+	static const char *btnsEn[] = {"Cancel", "Forget", ""};
+	const char **btns = Extras_IsGerman() ? btnsDe : btnsEn;
 
 	lv_obj_t *mbox =
 		lv_msgbox_create(
 			NULL,
-			"Forget OpenSky API?",
-			"Stored API credentials will be removed.\nDevice will restart.",
+			TR("OpenSky-Zugang vergessen?", "Forget OpenSky access?"),
+			TR("Die gespeicherten Zugangsdaten werden geloescht.\nDanach startet das Geraet neu.", "The saved credentials will be deleted.\nThe device will restart."),
 			btns,
 			false);
 
