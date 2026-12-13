@@ -8,7 +8,9 @@ extern char selectedIcao24[16];
 
 Aircraft *Radar_GetSelectedAircraft(void);
 
-void Radar_ReconcileSelection(void);
+bool Radar_ReconcileSelection(void);
+bool Radar_IsVisible(int index);
+void Radar_SelectStep(int dir);
 
 void Radar_Init(void);
 
@@ -26,3 +28,12 @@ void Radar_SweepTick(void);
 
 void Radar_PredictAircraft(void);
 extern bool showAircraftLabels;
+/* 0 = flight number, 1 = aircraft type */
+extern int radarLabelMode;   /* 0 = flight number, 1 = type, 2 = off */
+extern bool radarSweepEnabled;
+
+/* number of aircraft inside the radar circle */
+int Radar_VisibleCount(void);
+
+/* select the visible aircraft closest to a touch point (screen coords) */
+bool Radar_SelectAt(lv_coord_t x, lv_coord_t y);

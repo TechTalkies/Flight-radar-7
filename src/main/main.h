@@ -4,6 +4,8 @@ float GetRadarLat(void);
 float GetRadarLon(void);
 float GetRadarRange(void);
 
+void SetRadarRangeOnly(float rangeKm);
+
 void SetRadarSettings(
     float lat,
     float lon,
